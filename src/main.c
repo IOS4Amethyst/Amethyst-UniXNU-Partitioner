@@ -14,6 +14,8 @@ static void usage(FILE *f)
         "  %s apply    --plan DIR --confirm PHRASE --i-understand-data-loss\n"
         "  %s verify   --plan DIR\n"
         "  %s recover  --plan DIR\n"
+        "  %s revert   [--keep-gap] [--dry-run | --confirm PHRASE]\n"
+        "  %s grow     --resize-tool PATH [--dry-run | --confirm PHRASE]\n"
         "  %s selftest\n"
         "\n"
         "Global options:\n"
@@ -23,8 +25,14 @@ static void usage(FILE *f)
         "\n"
         "inspect is read-only. plan writes files only. apply performs the destructive\n"
         "resize only with a device-matched bundle, the exact confirmation phrase and\n"
-        "--i-understand-data-loss. There is no retry or rollback.\n",
-        TOOL_NAME, TOOL_NAME, TOOL_NAME, TOOL_NAME, TOOL_NAME, TOOL_NAME, TOOL_NAME);
+        "--i-understand-data-loss. There is no retry or rollback.\n"
+        "\n"
+        "revert needs no plan: it reads the GPT, removes unixnu and extends userdata\n"
+        "to the last usable LBA (or to the end of unixnu with --keep-gap). grow runs\n"
+        "after a reboot and expands F2FS into the reclaimed space with resize.f2fs.\n"
+        "Both print the CONFIRM phrase with --dry-run.\n",
+        TOOL_NAME, TOOL_NAME, TOOL_NAME, TOOL_NAME, TOOL_NAME, TOOL_NAME, TOOL_NAME,
+        TOOL_NAME, TOOL_NAME);
 }
 
 int selftest_run(void);
@@ -52,7 +60,8 @@ int main(int argc, char **argv)
     snprintf(p.base, sizeof(p.base), "/usb_otg/Amethyst-UniXNU-Partitioner");
     const char *root = NULL, *identity = NULL, *request = NULL, *plan = NULL;
     const char *confirm = NULL, *out = NULL;
-    int ack = 0;
+    int ack = 0, dry_run = 0, keep_gap = 0;
+    const char *resize_tool = NULL;
     const char *command = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -105,6 +114,16 @@ int main(int argc, char **argv)
                 return 2;
             }
             out = argv[i];
+        } else if (!strcmp(a, "--dry-run")) {
+            dry_run = 1;
+        } else if (!strcmp(a, "--keep-gap")) {
+            keep_gap = 1;
+        } else if (!strcmp(a, "--resize-tool")) {
+            if (++i >= argc) {
+                fprintf(stderr, "STOP: --resize-tool needs a path\n");
+                return 2;
+            }
+            resize_tool = argv[i];
         } else if (!strcmp(a, "--i-understand-data-loss")) {
             ack = 1;
         } else if (a[0] == '-') {
@@ -254,6 +273,22 @@ int main(int argc, char **argv)
         if (rc < 0)
             fprintf(stderr, "STOP: %s\n", err);
         return rc < 0 ? 1 : rc;
+    }
+
+    if (!strcmp(command, "revert")) {
+        if (revert_run(&p, dry_run, keep_gap, confirm, err, sizeof(err)) < 0) {
+            fprintf(stderr, "\nSTOP: %s\n", err);
+            return 1;
+        }
+        return 0;
+    }
+
+    if (!strcmp(command, "grow")) {
+        if (grow_run(&p, dry_run, resize_tool, confirm, err, sizeof(err)) < 0) {
+            fprintf(stderr, "\nSTOP: %s\n", err);
+            return 1;
+        }
+        return 0;
     }
 
     fprintf(stderr, "STOP: unknown command %s\n", command);

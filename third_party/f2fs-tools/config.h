@@ -1,0 +1,35 @@
+/* config.h for a static musl build of AOSP external/f2fs-tools 1.16.0.
+ * Used by scripts/build-resize-f2fs.sh. No libsparse, libselinux, lz4 or lzo. */
+#define HAVE_BYTESWAP_H 1
+#define HAVE_FCNTL_H 1
+#define HAVE_LINUX_FCNTL_H 1
+#define HAVE_LINUX_HDREG_H 1
+#define HAVE_LINUX_LIMITS_H 1
+#define HAVE_LINUX_MAJOR_H 1
+#define HAVE_LINUX_TYPES_H 1
+#define HAVE_LINUX_FS_H 1
+#define HAVE_MNTENT_H 1
+#define HAVE_STDLIB_H 1
+#define HAVE_STRING_H 1
+#define HAVE_SYS_IOCTL_H 1
+#define HAVE_SYS_MOUNT_H 1
+#define HAVE_SYS_UTSNAME_H 1
+#define HAVE_SYS_SYSMACROS_H 1
+#define HAVE_UNISTD_H 1
+#define HAVE_UUID_UUID_H 1
+#define HAVE_LIBUUID 1
+#define HAVE_FSYNC 1
+#define HAVE_FSTAT 1
+#define HAVE_GETMNTENT 1
+#define HAVE_SETMNTENT 1
+#define HAVE_PREAD 1
+#define HAVE_PWRITE 1
+#define HAVE_MEMSET 1
+#define HAVE_CLOCK_GETTIME 1
+#define HAVE_SYS_XATTR_H 1
+#define HAVE_LINUX_XATTR_H 1
+#define F2FS_MAJOR_VERSION 1
+#define F2FS_MINOR_VERSION 16
+#define F2FS_TOOLS_VERSION "1.16.0"
+#define F2FS_TOOLS_DATE "2023-04-11"
+#define HAVE_SCSI_SG_H 1

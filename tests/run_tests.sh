@@ -62,7 +62,7 @@ echo '== build host binary =='
 expect_ok 'host binary builds' \
     cc -DUNIXNU_TESTING -O2 -Wall -Wextra -Werror -Isrc \
     src/main.c src/selftest.c src/util.c src/gpt.c src/f2fs.c src/report.c \
-    src/device.c src/state.c src/plan.c src/apply.c -o "$HOST"
+    src/device.c src/state.c src/plan.c src/apply.c src/revert.c -o "$HOST"
 expect_ok 'host selftest passes' "$HOST" selftest
 expect_contains 'host selftest prints PASS' "$WORK/cmd.out" 'SELFTEST PASS'
 
@@ -815,6 +815,183 @@ printf '%s\n' "$((114432 * 8 + 1))" >"$FIX/sys/devices/fixture/block/sda/sda4/st
 expect_fail 'verify rejects a mismatched kernel unixnu range' \
     fixture_env "$HOST" verify --root "$FIX" --identity /identity.conf --plan /plans/p1
 
+echo '== revert without a plan, then grow =='
+# Split a fresh fixture, lose the plan, and undo the split from the GPT alone.
+# The pristine disk image is the reference: a full revert must reproduce it
+# byte for byte, because the original userdata ended at the last usable LBA.
+REV="$WORK/revert/fix"
+if python3 tests/make_fixture.py "$REV" --sectors=524288 >"$WORK/cmd.out" 2>&1; then
+    mkdir -p "$REV/plans" "$REV/out"
+    REV_DISK_PRISTINE=$(sha256sum "$REV/dev/block/sda" | cut -d' ' -f1)
+    REV_META_PRISTINE=$(sha256sum "$REV/dev/block/sda2" | cut -d' ' -f1)
+    dd if="$REV/dev/block/sda3" of="$WORK/revert/sb.pristine" bs=4096 count=2 status=none
+    cp "$REV/sys/devices/fixture/block/sda/sda3/size" "$WORK/revert/sda3.size"
+    cp "$REV/proc/mounts" "$WORK/revert/mounts.pristine"
+    printf 'mode = plan\nsize_gib = 0.0625\nplan_dir = /plans/r\n' >"$REV/plans/req.conf"
+    rev() { env UNIXNU_TEST_STATFS="$REV/fixtures/statfs" "$HOST" "$@" --root "$REV" \
+        --identity /identity.conf --base /out; }
+    if rev plan --request /plans/req.conf >"$WORK/cmd.out" 2>&1; then
+        rc_confirm=$(sed -n 's/^confirm=//p' "$REV/plans/r/plan.conf")
+        printf 'mode = apply\nplan = /plans/r\nconfirm = %s\nacknowledge_data_loss = yes\n' \
+            "$rc_confirm" >"$REV/plans/apply.conf"
+        expect_ok 'revert fixture: split applies' env UNIXNU_TEST_STATFS="$REV/fixtures/statfs" \
+            UNIXNU_TEST_FAKE_SHRINK=1 UNIXNU_TEST_FAKE_UNMOUNT=1 "$HOST" apply --root "$REV" \
+            --identity /identity.conf --request /plans/apply.conf
+        python3 tests/mock_reboot.py "$REV" "$REV/plans/r" >/dev/null
+        cp "$REV/dev/block/sda" "$WORK/revert/sda.split"
+        rm -rf "$REV/plans/r"   # the plan is lost
+
+        expect_ok 'revert --dry-run reads the split layout' rev revert --dry-run
+        expect_contains 'dry run reports the split' "$WORK/cmd.out" 'STATE: split'
+        expect_contains 'dry run names unixnu' "$WORK/cmd.out" 'unixnu    entry'
+        PHRASE=$(sed -n 's/^CONFIRM: //p' "$WORK/cmd.out")
+        if [ "$(sha256sum "$REV/dev/block/sda" | cut -d' ' -f1)" = \
+             "$(sha256sum "$WORK/revert/sda.split" | cut -d' ' -f1)" ]; then
+            ok 'revert --dry-run writes nothing'
+        else
+            bad 'revert --dry-run writes nothing'
+        fi
+        expect_fail 'revert refuses without a confirmation phrase' rev revert
+        expect_fail 'revert refuses a wrong confirmation phrase' rev revert --confirm 'revert x 1 2'
+        if [ "$(sha256sum "$REV/dev/block/sda" | cut -d' ' -f1)" = \
+             "$(sha256sum "$WORK/revert/sda.split" | cut -d' ' -f1)" ]; then
+            ok 'refused reverts write nothing'
+        else
+            bad 'refused reverts write nothing'
+        fi
+
+        # --keep-gap stops at the end of unixnu.
+        cp "$WORK/revert/sda.split" "$WORK/revert/sda.keep"
+        cp "$REV/dev/block/sda" "$WORK/revert/sda.hold"
+        cp "$WORK/revert/sda.keep" "$REV/dev/block/sda"
+        rev revert --keep-gap --dry-run >"$WORK/cmd.out" 2>&1
+        KPHRASE=$(sed -n 's/^CONFIRM: //p' "$WORK/cmd.out")
+        expect_ok 'revert --keep-gap completes' rev revert --keep-gap --confirm "$KPHRASE"
+        expect_contains 'keep-gap leaves the tail unallocated' "$WORK/cmd.out" 'left unallocated'
+        cp "$WORK/revert/sda.hold" "$REV/dev/block/sda"
+
+        ls -1d "$REV"/out/revert-* 2>/dev/null | sort >"$WORK/revert/dirs.before"
+        expect_ok 'revert completes with the confirmation phrase' rev revert --confirm "$PHRASE"
+        expect_contains 'revert reports completion' "$WORK/cmd.out" 'REVERT COMPLETE'
+        if [ "$(sha256sum "$REV/dev/block/sda" | cut -d' ' -f1)" = "$REV_DISK_PRISTINE" ]; then
+            ok 'reverted GPT is byte-identical to the original disk'
+        else
+            bad 'reverted GPT is byte-identical to the original disk'
+        fi
+        if [ "$(sha256sum "$REV/dev/block/sda2" | cut -d' ' -f1)" = "$REV_META_PRISTINE" ]; then
+            ok 'metadata is untouched by revert'
+        else
+            bad 'metadata is untouched by revert'
+        fi
+        sdir=$(ls -1d "$REV"/out/revert-* 2>/dev/null | sort | comm -13 "$WORK/revert/dirs.before" - | head -n 1)
+        if [ "$(ls -1d "$REV"/out/revert-* | wc -l)" -eq 2 ]; then
+            ok 'each revert saves to its own directory'
+        else
+            bad 'each revert saves to its own directory'
+        fi
+        if [ -n "$sdir" ] && cmp -s "$sdir/gpt-primary.before" <(head -c "$(wc -c <"$sdir/gpt-primary.before")" "$WORK/revert/sda.split"); then
+            ok 'revert saved the split GPT before writing'
+        else
+            bad 'revert saved the split GPT before writing'
+        fi
+        expect_ok 'a second revert is a no-op' rev revert --dry-run
+        expect_contains 'second revert reports reverted' "$WORK/cmd.out" 'STATE: reverted'
+
+        # Interrupted revert: backup written, primary still split.
+        cp "$WORK/revert/sda.split" "$REV/dev/block/sda"
+        total=$(wc -c <"$REV/dev/block/sda")
+        blen=$(wc -c <"$sdir/gpt-backup.after")
+        dd if="$sdir/gpt-backup.after" of="$REV/dev/block/sda" bs=1 seek=$((total - blen)) \
+            conv=notrunc status=none
+        expect_ok 'torn GPT: dry run still reads the primary copy' rev revert --dry-run
+        expect_contains 'torn GPT: copy damage is reported' "$WORK/cmd.out" 'damaged or out of date'
+        TPHRASE=$(sed -n 's/^CONFIRM: //p' "$WORK/cmd.out")
+        expect_ok 'torn GPT: revert finishes the job' rev revert --confirm "$TPHRASE"
+        if [ "$(sha256sum "$REV/dev/block/sda" | cut -d' ' -f1)" = "$REV_DISK_PRISTINE" ]; then
+            ok 'torn GPT: result is byte-identical to the original disk'
+        else
+            bad 'torn GPT: result is byte-identical to the original disk'
+        fi
+
+        # Interrupted the other way: primary corrupted, backup already reverted.
+        cp "$WORK/revert/sda.split" "$REV/dev/block/sda"
+        dd if="$sdir/gpt-backup.after" of="$REV/dev/block/sda" bs=1 seek=$((total - blen)) \
+            conv=notrunc status=none
+        printf 'XXXX' | dd of="$REV/dev/block/sda" bs=1 seek=$((4096 + 40)) conv=notrunc status=none
+        expect_ok 'torn primary: dry run reads the reverted backup' rev revert --dry-run
+        expect_contains 'torn primary: repair is offered' "$WORK/cmd.out" 'STATE: needs-repair'
+        RPHRASE=$(sed -n 's/^CONFIRM: //p' "$WORK/cmd.out")
+        expect_ok 'torn primary: revert repairs it' rev revert --confirm "$RPHRASE"
+        if [ "$(sha256sum "$REV/dev/block/sda" | cut -d' ' -f1)" = "$REV_DISK_PRISTINE" ]; then
+            ok 'torn primary: result is byte-identical to the original disk'
+        else
+            bad 'torn primary: result is byte-identical to the original disk'
+        fi
+
+        # Something other than a partitioner split must be refused.
+        cp "$WORK/revert/sda.split" "$WORK/revert/sda.other"
+        python3 - "$WORK/revert/sda.other" <<'PY'
+import struct, sys, zlib
+p = sys.argv[1]
+d = bytearray(open(p, 'rb').read())
+sec = 4096
+hdr = sec
+count = struct.unpack_from('<I', d, hdr + 80)[0]
+tbl = 2 * sec
+for i in range(count):
+    e = tbl + i * 128
+    name = d[e + 56:e + 128].decode('utf-16le').rstrip('\0')
+    if name == 'unixnu':
+        d[e:e + 16] = bytes(range(1, 17))   # not the Linux data GUID
+crc = zlib.crc32(bytes(d[tbl:tbl + count * 128])) & 0xffffffff
+struct.pack_into('<I', d, hdr + 88, crc)
+struct.pack_into('<I', d, hdr + 16, 0)
+struct.pack_into('<I', d, hdr + 16, zlib.crc32(bytes(d[hdr:hdr + 92])) & 0xffffffff)
+open(p, 'wb').write(d)
+PY
+        cp "$REV/dev/block/sda" "$WORK/revert/sda.hold"
+        cp "$WORK/revert/sda.other" "$REV/dev/block/sda"
+        expect_fail 'revert refuses a unixnu with a foreign type GUID' rev revert --dry-run
+        cp "$WORK/revert/sda.hold" "$REV/dev/block/sda"
+
+        # Grow, after the "reboot" that makes the kernel see the merged userdata.
+        cp "$WORK/revert/sda.split" "$WORK/revert/unused" 2>/dev/null
+        expect_fail 'grow refuses while the kernel view is stale' \
+            rev grow --dry-run --resize-tool /bin/true
+        cp "$WORK/revert/sda3.size" "$REV/sys/devices/fixture/block/sda/sda3/size"
+        rm -f "$REV/dev/block/by-name/unixnu"
+        cp "$WORK/revert/mounts.pristine" "$REV/proc/mounts"
+        expect_ok 'grow --dry-run sees the shrunken F2FS' rev grow --dry-run
+        expect_contains 'grow reports work to do' "$WORK/cmd.out" 'STATE: needs-grow'
+        GPHRASE=$(sed -n 's/^CONFIRM: //p' "$WORK/cmd.out")
+        printf '#!/bin/sh\nexit 3\n' >"$WORK/revert/fail-resize"
+        chmod +x "$WORK/revert/fail-resize"
+        expect_fail 'grow reports a failing resize.f2fs' env UNIXNU_TEST_FAKE_UNMOUNT=1 \
+            UNIXNU_TEST_STATFS="$REV/fixtures/statfs" "$HOST" grow --root "$REV" \
+            --identity /identity.conf --base /out --resize-tool "$WORK/revert/fail-resize" \
+            --confirm "$GPHRASE"
+        cp "$WORK/revert/mounts.pristine" "$REV/proc/mounts"
+        # A stand-in resize.f2fs that restores the original superblock pair,
+        # which is what a successful grow back to full size produces.
+        printf '#!/bin/sh\n[ "$1" = -F ] || exit 9\ndd if="%s" of="$2" bs=4096 count=2 conv=notrunc status=none\n' \
+            "$WORK/revert/sb.pristine" >"$WORK/revert/fake-resize"
+        chmod +x "$WORK/revert/fake-resize"
+        expect_ok 'grow runs resize.f2fs and reports the new size' env UNIXNU_TEST_FAKE_UNMOUNT=1 \
+            UNIXNU_TEST_STATFS="$REV/fixtures/statfs" "$HOST" grow --root "$REV" \
+            --identity /identity.conf --base /out --resize-tool "$WORK/revert/fake-resize" \
+            --confirm "$GPHRASE"
+        expect_contains 'grow reports completion' "$WORK/cmd.out" 'GROW COMPLETE'
+        cp "$WORK/revert/mounts.pristine" "$REV/proc/mounts"
+        expect_ok 'grow is a no-op once F2FS fills userdata' rev grow --dry-run
+        expect_contains 'grow reports grown' "$WORK/cmd.out" 'STATE: grown'
+    else
+        bad 'revert fixture: planning succeeds'
+        sed 's/^/    /' "$WORK/cmd.out" | tail -5
+    fi
+else
+    bad 'revert fixture builds'
+fi
+
 echo '== static helper and terminal script =='
 if [ -x out/partitioner ]; then
     ok 'static helper exists'
@@ -866,16 +1043,25 @@ if [ -f "$SCRIPT" ]; then
     else
         bad 'terminal script pins the helper hash'
     fi
-    size=$(sed -n "s/^HELPER_SIZE='\([0-9]*\)'$/\1/p" "$SCRIPT" | head -n 1)
-    if [ -n "$size" ] &&
-       [ "$(tail -c "$size" "$SCRIPT" | sha256sum | cut -d' ' -f1)" = "$HELPER_SHA" ]; then
-        ok 'terminal script payload matches the built helper'
+    size=$(sed -n "s/^HELPER_SIZE='\\([0-9]*\\)'$/\\1/p" "$SCRIPT" | head -n 1)
+    rsize=$(sed -n "s/^RESIZE_SIZE='\\([0-9]*\\)'$/\\1/p" "$SCRIPT" | head -n 1)
+    RESIZE_SHA=$(sha256sum out/resize.f2fs 2>/dev/null | cut -d' ' -f1)
+    if [ -n "$size" ] && [ -n "$rsize" ] &&
+       [ "$(tail -c $((size + rsize)) "$SCRIPT" | head -c "$size" | sha256sum | cut -d' ' -f1)" = "$HELPER_SHA" ]; then
+        ok 'terminal script helper payload matches the built helper'
     else
-        bad 'terminal script payload matches the built helper'
+        bad 'terminal script helper payload matches the built helper'
     fi
-    if [ -n "$size" ]; then
+    if [ -n "$rsize" ] && [ -n "$RESIZE_SHA" ] &&
+       grep -Fq "RESIZE_SHA256='$RESIZE_SHA'" "$SCRIPT" &&
+       [ "$(tail -c "$rsize" "$SCRIPT" | sha256sum | cut -d' ' -f1)" = "$RESIZE_SHA" ]; then
+        ok 'terminal script resize.f2fs payload matches out/resize.f2fs and its pin'
+    else
+        bad 'terminal script resize.f2fs payload matches out/resize.f2fs and its pin'
+    fi
+    if [ -n "$size" ] && [ -n "$rsize" ]; then
         total=$(wc -c <"$SCRIPT" | tr -d ' ')
-        head -c $((total - size)) "$SCRIPT" >"$WORK/front.sh"
+        head -c $((total - size - rsize)) "$SCRIPT" >"$WORK/front.sh"
         if tail -n 1 "$WORK/front.sh" | grep -qx '__HELPER_PAYLOAD__' &&
            sh -n "$WORK/front.sh" 2>/dev/null; then
             ok 'terminal script front end has valid shell syntax'
@@ -887,6 +1073,12 @@ if [ -f "$SCRIPT" ]; then
         else
             ok 'terminal script performs no network access'
         fi
+    fi
+    if [ -n "${QEMU_AARCH64:-}" ] && [ -x "$QEMU_AARCH64" ] && [ -n "$rsize" ]; then
+        tail -c "$rsize" "$SCRIPT" >"$WORK/resize.f2fs"
+        chmod +x "$WORK/resize.f2fs"
+        expect_ok 'embedded resize.f2fs runs under qemu' "$QEMU_AARCH64" "$WORK/resize.f2fs" -V
+        expect_contains 'embedded resize.f2fs reports its version' "$WORK/cmd.out" 'resize.f2fs 1.16.0'
     fi
     if TMPDIR="$WORK" sh "$SCRIPT" --help >"$WORK/cmd.out" 2>&1 &&
        grep -Fq 'terminal edition' "$WORK/cmd.out"; then

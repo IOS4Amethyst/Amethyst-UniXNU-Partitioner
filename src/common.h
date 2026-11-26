@@ -21,7 +21,7 @@
 #include <unistd.h>
 
 #define TOOL_NAME "amethyst-unixnu-partitioner"
-#define TOOL_VERSION "0.5.1"
+#define TOOL_VERSION "0.6.0"
 #define MIB UINT64_C(1048576)
 #define GIB UINT64_C(1073741824)
 #define GPT_ENTRY_SIZE 128U
@@ -299,6 +299,30 @@ int gpt_check_basic_layout(const gpt_t *gpt, int userdata_index, char *detail, s
 int gpt_compare_entry_identity(const gpt_entry_t *a, const gpt_entry_t *b,
                                char *detail, size_t detail_len);
 
+/* Revert: unixnu merged back into userdata. */
+typedef struct {
+    int already;               /* no unixnu entry: nothing to merge */
+    int userdata_index;
+    int unixnu_index;
+    uint32_t sector;
+    uint64_t userdata_start;
+    uint64_t userdata_old_end;
+    uint64_t userdata_new_end;
+    uint64_t unixnu_start;
+    uint64_t unixnu_end;
+    uint64_t last_usable;
+} merge_t;
+
+#define GPT_SOURCE_BOTH 0
+#define GPT_SOURCE_PRIMARY 1
+#define GPT_SOURCE_BACKUP 2
+int gpt_read_fd_lenient(int fd, uint32_t sector, uint64_t total_sectors, gpt_t *gpt,
+                        int *source, char *err, size_t errlen);
+int gpt_make_merge(const gpt_t *gpt, int keep_gap, merge_t *m,
+                   uint8_t **primary_out, size_t *primary_len_out,
+                   uint8_t **backup_out, size_t *backup_len_out,
+                   char *err, size_t errlen);
+
 /* f2fs.c */
 int f2fs_probe_fd(int fd, uint64_t partition_bytes, f2fs_info_t *info, char *err, size_t errlen);
 int f2fs_probe_path(const char *path, uint64_t partition_bytes, f2fs_info_t *info, char *err, size_t errlen);
@@ -416,6 +440,12 @@ int apply_run(const paths_t *p, const char *plan_dir, const char *confirm,
               int acknowledge_data_loss, char *err, size_t errlen);
 int verify_run(const paths_t *p, const char *plan_dir, char *err, size_t errlen);
 int recover_run(const paths_t *p, const char *plan_dir, char *err, size_t errlen);
+
+/* revert.c */
+int revert_run(const paths_t *p, int dry_run, int keep_gap, const char *confirm,
+               char *err, size_t errlen);
+int grow_run(const paths_t *p, int dry_run, const char *resize_tool, const char *confirm,
+             char *err, size_t errlen);
 
 /* util helper for plan/apply */
 int sha256_region(int fd, uint64_t length, uint8_t out[32]);

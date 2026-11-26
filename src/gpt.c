@@ -503,3 +503,232 @@ int gpt_compare_entry_identity(const gpt_entry_t *a, const gpt_entry_t *b,
     }
     return 0;
 }
+
+/* ------------------------------------------------------------------------ */
+/* Revert support: merge unixnu back into userdata.                          */
+/* ------------------------------------------------------------------------ */
+
+static int protective_mbr_ok(const uint8_t *mbr)
+{
+    if (mbr[510] != 0x55 || mbr[511] != 0xaa)
+        return 0;
+    int ee = 0;
+    for (int i = 0; i < 4; i++) {
+        uint8_t type = mbr[446 + i * 16 + 4];
+        if (type == 0xee)
+            ee++;
+        else if (type != 0)
+            return 0;
+    }
+    return ee == 1;
+}
+
+/* Rebuild both GPT regions from one valid copy: its header sector, its entry
+ * table and the on-disk protective MBR. Used only when the other copy is torn,
+ * which is what an interrupted revert or apply leaves behind. */
+static int gpt_rebuild_pair(const uint8_t *mbr, const uint8_t *hdr_sector, const uint8_t *table,
+                            uint32_t sector, uint64_t total_sectors, uint32_t blocks,
+                            uint8_t **primary_out, size_t *plen_out,
+                            uint8_t **backup_out, size_t *blen_out)
+{
+    size_t plen = (size_t)(2 + blocks) * sector;
+    size_t blen = (size_t)(1 + blocks) * sector;
+    size_t tlen = (size_t)blocks * sector;
+    uint8_t *primary = xcalloc(1, plen);
+    uint8_t *backup = xcalloc(1, blen);
+    memcpy(primary, mbr, sector);
+    memcpy(primary + 2ULL * sector, table, tlen);
+    memcpy(backup, table, tlen);
+    for (int which = 0; which < 2; which++) {
+        uint8_t *h = which ? backup + tlen : primary + sector;
+        memcpy(h, hdr_sector, sector);
+        uint64_t my = which ? total_sectors - 1 : 1;
+        uint64_t alt = which ? 1 : total_sectors - 1;
+        uint64_t entries = which ? total_sectors - 1 - blocks : 2;
+        put64(h + 24, my);
+        put64(h + 32, alt);
+        put64(h + 72, entries);
+        put32(h + 16, 0);
+        put32(h + 16, crc32_buf(h, 92));
+    }
+    *primary_out = primary;
+    *plen_out = plen;
+    *backup_out = backup;
+    *blen_out = blen;
+    return 0;
+}
+
+/* Try to load one GPT copy on its own. which = 0 primary, 1 backup. */
+static int gpt_load_single(int fd, uint32_t sector, uint64_t total_sectors, int which,
+                           gpt_t *gpt, char *err, size_t errlen)
+{
+    uint64_t hdr_lba = which ? total_sectors - 1 : 1;
+    uint8_t *hdr = xmalloc(sector);
+    uint8_t *mbr = xmalloc(sector);
+    int rc = -1;
+    uint8_t *table = NULL, *primary = NULL, *backup = NULL;
+    size_t plen = 0, blen = 0;
+    if (pread(fd, hdr, sector, (off_t)(hdr_lba * sector)) != (ssize_t)sector ||
+        pread(fd, mbr, sector, 0) != (ssize_t)sector) {
+        failf(err, errlen, "cannot read GPT header: %s", strerror(errno));
+        goto out;
+    }
+    parsed_header_t h;
+    if (parse_header(hdr, sector, sector, hdr_lba, total_sectors, &h, err, errlen) < 0)
+        goto out;
+    if (!protective_mbr_ok(mbr)) {
+        failf(err, errlen, "protective MBR is damaged");
+        goto out;
+    }
+    size_t tlen = (size_t)h.blocks * sector;
+    table = xmalloc(tlen);
+    if (pread(fd, table, tlen, (off_t)(h.entries_lba * sector)) != (ssize_t)tlen) {
+        failf(err, errlen, "cannot read GPT entry table: %s", strerror(errno));
+        goto out;
+    }
+    if (crc32_buf(table, (size_t)h.count * GPT_ENTRY_SIZE) != h.entries_crc) {
+        failf(err, errlen, "%s GPT entry array CRC mismatch", which ? "backup" : "primary");
+        goto out;
+    }
+    gpt_rebuild_pair(mbr, hdr, table, sector, total_sectors, h.blocks,
+                     &primary, &plen, &backup, &blen);
+    rc = gpt_parse(primary, plen, backup, blen, sector, total_sectors, gpt, err, errlen);
+out:
+    free(hdr);
+    free(mbr);
+    free(table);
+    free(primary);
+    free(backup);
+    return rc;
+}
+
+int gpt_read_fd_lenient(int fd, uint32_t sector, uint64_t total_sectors, gpt_t *gpt,
+                        int *source, char *err, size_t errlen)
+{
+    char e0[512] = "", e1[512] = "", e2[512] = "";
+    if (gpt_read_fd(fd, sector, total_sectors, gpt, e0, sizeof(e0)) == 0) {
+        *source = GPT_SOURCE_BOTH;
+        return 0;
+    }
+    gpt_free(gpt);
+    if (gpt_load_single(fd, sector, total_sectors, 0, gpt, e1, sizeof(e1)) == 0) {
+        *source = GPT_SOURCE_PRIMARY;
+        return 0;
+    }
+    gpt_free(gpt);
+    if (gpt_load_single(fd, sector, total_sectors, 1, gpt, e2, sizeof(e2)) == 0) {
+        *source = GPT_SOURCE_BACKUP;
+        return 0;
+    }
+    gpt_free(gpt);
+    return failf(err, errlen, "no usable GPT copy (pair: %s; primary: %s; backup: %s)", e0, e1, e2);
+}
+
+int gpt_make_merge(const gpt_t *gpt, int keep_gap, merge_t *m,
+                   uint8_t **primary_out, size_t *primary_len_out,
+                   uint8_t **backup_out, size_t *backup_len_out,
+                   char *err, size_t errlen)
+{
+    memset(m, 0, sizeof(*m));
+    *primary_out = *backup_out = NULL;
+    const gpt_entry_t *u = NULL, *x = NULL;
+    for (size_t i = 0; i < gpt->n_entries; i++) {
+        const gpt_entry_t *e = &gpt->entries[i];
+        if (!strcmp(e->name, "userdata")) {
+            if (u)
+                return failf(err, errlen, "more than one GPT entry is named userdata");
+            u = e;
+        } else if (!strcasecmp(e->name, "unixnu")) {
+            if (x)
+                return failf(err, errlen, "more than one GPT entry is named unixnu");
+            x = e;
+        }
+    }
+    if (!u)
+        return failf(err, errlen, "no GPT entry named userdata");
+    m->sector = gpt->sector;
+    m->userdata_index = (int)u->index;
+    m->userdata_start = u->start;
+    m->userdata_old_end = u->end;
+    m->last_usable = gpt->last_usable;
+    for (size_t i = 0; i < gpt->n_entries; i++) {
+        const gpt_entry_t *e = &gpt->entries[i];
+        if (e == u || e == x)
+            continue;
+        if (e->end >= u->start)
+            return failf(err, errlen, "%s (entry %u) lies after the start of userdata; "
+                         "this is not a layout the partitioner created", e->name, e->index);
+    }
+    if (!x) {
+        m->already = 1;
+        m->userdata_new_end = u->end;
+        return 0;
+    }
+    static const uint8_t linux_guid[16] = {
+        0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47,
+        0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4
+    };
+    if (memcmp(x->type_guid, linux_guid, 16))
+        return failf(err, errlen, "unixnu does not have the Linux data type GUID the partitioner uses");
+    if (x->start <= u->end)
+        return failf(err, errlen, "unixnu does not come after userdata");
+    if (u->start * gpt->sector % F2FS_BLOCK_BYTES)
+        return failf(err, errlen, "userdata start is not aligned to a 4096-byte F2FS block");
+    m->unixnu_index = (int)x->index;
+    m->unixnu_start = x->start;
+    m->unixnu_end = x->end;
+    m->userdata_new_end = keep_gap ? x->end : gpt->last_usable;
+    if (m->userdata_new_end < x->end || m->userdata_new_end > gpt->last_usable)
+        return failf(err, errlen, "calculated userdata end is outside the usable range");
+
+    uint8_t *primary = xmalloc(gpt->primary_len);
+    uint8_t *backup = xmalloc(gpt->backup_len);
+    memcpy(primary, gpt->primary, gpt->primary_len);
+    memcpy(backup, gpt->backup, gpt->backup_len);
+    uint8_t *tables[2] = {primary + 2ULL * gpt->sector, backup};
+    for (int t = 0; t < 2; t++) {
+        put64(tables[t] + (size_t)(u->index - 1) * GPT_ENTRY_SIZE + 40, m->userdata_new_end);
+        memset(tables[t] + (size_t)(x->index - 1) * GPT_ENTRY_SIZE, 0, GPT_ENTRY_SIZE);
+    }
+    uint32_t table_crc = crc32_buf(tables[0], (size_t)gpt->count * GPT_ENTRY_SIZE);
+    for (int which = 0; which < 2; which++) {
+        uint8_t *img = which ? backup : primary;
+        size_t hdr_off = which ? gpt->backup_len - gpt->sector : gpt->sector;
+        put32(img + hdr_off + 88, table_crc);
+        put32(img + hdr_off + 16, 0);
+        put32(img + hdr_off + 16, crc32_buf(img + hdr_off, 92));
+    }
+    gpt_t check;
+    if (gpt_parse(primary, gpt->primary_len, backup, gpt->backup_len, gpt->sector,
+                  gpt->total_sectors, &check, err, errlen) < 0) {
+        free(primary);
+        free(backup);
+        return -1;
+    }
+    /* Every entry except the two we touched must be byte-identical. */
+    for (uint32_t i = 0; i < gpt->count; i++) {
+        const uint8_t *n = check.table + (size_t)i * GPT_ENTRY_SIZE;
+        const uint8_t *o = gpt->table + (size_t)i * GPT_ENTRY_SIZE;
+        if (i + 1 == u->index) {
+            if (memcmp(n, o, 40) || memcmp(n + 48, o + 48, 80) ||
+                le64(n + 40) != m->userdata_new_end)
+                goto bad;
+        } else if (i + 1 == x->index) {
+            if (!is_zero(n, GPT_ENTRY_SIZE))
+                goto bad;
+        } else if (memcmp(n, o, GPT_ENTRY_SIZE)) {
+            goto bad;
+        }
+    }
+    gpt_free(&check);
+    *primary_out = primary;
+    *primary_len_out = gpt->primary_len;
+    *backup_out = backup;
+    *backup_len_out = gpt->backup_len;
+    return 0;
+bad:
+    gpt_free(&check);
+    free(primary);
+    free(backup);
+    return failf(err, errlen, "internal check failed: merged GPT changed an unexpected entry");
+}

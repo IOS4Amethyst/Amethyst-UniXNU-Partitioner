@@ -14,7 +14,7 @@ HOST_CFLAGS=${HOST_CFLAGS:-"-DUNIXNU_TESTING -O2 -Wall -Wextra -Werror -Isrc"}
 TARGET_CFLAGS=${TARGET_CFLAGS:-"-O2 -Wall -Wextra -Werror -Isrc"}
 
 SOURCES="src/main.c src/selftest.c src/util.c src/gpt.c src/f2fs.c \
-         src/report.c src/device.c src/state.c src/plan.c src/apply.c"
+         src/report.c src/device.c src/state.c src/plan.c src/apply.c src/revert.c"
 
 find_clang() {
     if [ -n "${CLANG:-}" ]; then
@@ -90,9 +90,18 @@ fi
 HELPER_SHA256=$(sha256sum out/partitioner | cut -d' ' -f1)
 [ -n "$HELPER_SHA256" ] || { echo "error: cannot hash helper" >&2; exit 1; }
 
+echo "== resize.f2fs (for grow) =="
+if [ -z "${SKIP_RESIZE_BUILD:-}" ]; then
+    CLANG="$TARGET_CLANG" SYSROOT="$MUSL_SYSROOT" sh scripts/build-resize-f2fs.sh
+elif [ ! -f out/resize.f2fs ]; then
+    echo "error: SKIP_RESIZE_BUILD is set but out/resize.f2fs is missing" >&2
+    exit 1
+fi
+
 echo "== terminal script =="
 rm -f dist/amethyst-unixnu.sh
-HELPER=out/partitioner OUT=dist/amethyst-unixnu.sh sh scripts/make-terminal-script.sh
+HELPER=out/partitioner RESIZE=out/resize.f2fs OUT=dist/amethyst-unixnu.sh \
+    sh scripts/make-terminal-script.sh
 echo
 echo "== artifacts =="
 cat dist/SHA256SUMS

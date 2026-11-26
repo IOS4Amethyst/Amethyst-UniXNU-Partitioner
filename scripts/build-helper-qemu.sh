@@ -39,7 +39,7 @@ trap 'rm -rf "$WORK"' EXIT INT TERM
 mkdir -p "$WORK" "$(dirname "$OUTPUT")"
 
 CFLAGS="-O2 -Wall -Wextra -Werror -Isrc"
-for f in main selftest util gpt f2fs report device state plan apply; do
+for f in main selftest util gpt f2fs report device state plan apply revert; do
     "$QEMU" -L "$ROOTFS" "$CC1" -quiet $CFLAGS src/$f.c -o "$WORK/$f.s"
     "$QEMU" -L "$ROOTFS" "$AS" "$WORK/$f.s" -o "$WORK/$f.o"
 done

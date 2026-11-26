@@ -4,9 +4,11 @@ Experimental recovery-side tooling that creates a `unixnu` GPT partition beside
 the existing Android `userdata` partition on the Xiaomi Redmi Note 14 Pro+ 5G
 (`amethyst`, SM7635).
 
-**Status:** version 0.5.1 (the helper embedded in `dist/amethyst-unixnu.sh`)
-completed inspect, plan and apply on an Amethyst. It is still experimental: keep
-independent backups of `userdata` and `metadata` before every apply. See
+**Status:** version 0.5.1 completed inspect, plan and apply on an Amethyst.
+Version 0.6.0, embedded in `dist/amethyst-unixnu.sh`, adds `revert` and `grow`
+without changing the inspect/plan/apply code. **`revert` and `grow` have only
+been tested offline** (synthetic fixtures, and `resize.f2fs` under qemu), not
+yet on the phone. Keep independent backups of `userdata` and `metadata`. See
 [`docs/HARDWARE-TEST-REPORT.md`](docs/HARDWARE-TEST-REPORT.md) and
 [`docs/COMPATIBILITY-REPORT.md`](docs/COMPATIBILITY-REPORT.md).
 
@@ -20,8 +22,10 @@ Inspect reports every blocker as `UNSUPPORTED [fixable-in-recovery]` or
 layout cannot be split.
 
 The tool never installs an OS, never formats `unixnu`, and never writes boot
-images. It only shrinks F2FS online and rewrites the two GPT copies after a
-device-matched plan has been reviewed and explicitly confirmed.
+images. A split shrinks F2FS online and rewrites the two GPT copies after a
+device-matched plan has been reviewed and explicitly confirmed. A revert
+rewrites only the two GPT copies, and `grow` only expands F2FS, each after its
+own confirmation.
 
 ## What it does
 
@@ -61,10 +65,11 @@ Unsupported conditions stop plan/apply. Inspect still writes a report and marks
 
 ## The script
 
-`dist/amethyst-unixnu.sh` is a shell front end with the statically linked
-AArch64 helper appended to it. On start it copies itself to `/tmp` (so it never
-holds `/sdcard` open), extracts the helper to RAM, checks it is ELF64/AArch64
-and matches the pinned SHA-256, and only then runs it. It never downloads
+`dist/amethyst-unixnu.sh` is a shell front end with two statically linked
+AArch64 programs appended to it: the partitioner helper and `resize.f2fs`
+(built from AOSP `external/f2fs-tools`, used only by `grow`). On start it copies itself to `/tmp` (so it never
+holds `/sdcard` open), extracts both programs to RAM, checks they are ELF64/AArch64
+and match their pinned SHA-256 hashes, and only then runs them. It never downloads
 anything.
 
 | Command | What it does | Writes partitions? |
@@ -75,6 +80,8 @@ anything.
 | `sh amethyst-unixnu.sh apply [--plan DIR]` | Apply a plan (newest plan by default) | Yes |
 | `sh amethyst-unixnu.sh verify [--plan DIR]` | Read-only check after reboot | No |
 | `sh amethyst-unixnu.sh recover [--plan DIR]` | Read-only stage/log summary | No |
+| `sh amethyst-unixnu.sh revert [--keep-gap]` | Undo a split: remove `unixnu`, give its space back to `userdata` (no plan needed) | Yes, GPT only |
+| `sh amethyst-unixnu.sh grow` | After revert and a reboot: expand Android's F2FS into that space | Yes, F2FS only |
 | `sh amethyst-unixnu.sh selftest` | Helper's built-in tests | No |
 
 Reports, plans and a session log go to
@@ -189,6 +196,61 @@ and the resized F2FS superblock. It does not format or create a filesystem in
 Then boot Android and confirm `userdata` still mounts and files are intact.
 Create and test the UniXNU filesystem separately; that is outside this tool's
 scope.
+
+## Undo a split (revert)
+
+`revert` needs **no plan bundle**. It reads the partition table on the disk and
+refuses unless it looks like a split this tool made: `userdata` followed only by
+a `unixnu` partition with the Linux data type GUID, and nothing else after the
+start of `userdata`.
+
+### 1. Merge the partition table
+
+Boot recovery, then:
+
+```sh
+adb push dist/amethyst-unixnu.sh /tmp/
+adb shell
+cd /
+sh /tmp/amethyst-unixnu.sh revert
+```
+
+It prints the current layout and the result, then waits for you to type
+`REVERT`. The `unixnu` entry is cleared and `userdata` is extended to the last
+usable LBA, which is where it originally ended on Amethyst (`sda33`, LBA
+`2539520..124477434`). The 1 GiB gap left by `reserve_mib` comes back too.
+`--keep-gap` stops at the end of `unixnu` and leaves the gap unallocated.
+
+Only the two GPT copies are written: the backup first, then the primary, each
+read back and compared. `userdata` keeps its start, type GUID, unique GUID,
+attributes and name, and every other entry is byte-identical. Before writing,
+the current and new tables are saved under
+`<dir>/Amethyst-UniXNU-Partitioner/revert-<timestamp>/`.
+
+If revert is interrupted, run it again. It reads whichever GPT copy is still
+valid and finishes or repairs the other one.
+
+**Anything stored in `unixnu` is lost.** Android's files in `userdata` are not
+moved or rewritten by revert.
+
+### 2. Reboot and grow the Android filesystem
+
+The running kernel keeps the old partition sizes until a reboot. Reboot to
+recovery, decrypt and mount `/data`, push the script to `/tmp` again (it is
+cleared on reboot) and run:
+
+```sh
+sh /tmp/amethyst-unixnu.sh grow
+```
+
+`grow` checks that the kernel and the decrypted `/data` device both see the
+larger `userdata`, then asks you to type `GROW`. It unmounts `/data` and runs
+the bundled `resize.f2fs -F` on the decrypted device, then reads the superblock
+back to confirm the filesystem grew. The kernel's `F2FS_IOC_RESIZE_FS`, which
+apply uses to shrink, cannot expand, so this step needs `resize.f2fs`.
+
+Android boots without `grow`; it just does not see the extra space until you
+run it.
 
 ## Before you touch `unixnu`
 

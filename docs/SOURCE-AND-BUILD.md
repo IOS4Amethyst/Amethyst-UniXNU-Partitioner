@@ -17,9 +17,12 @@ This directory is self-contained. Nothing here modifies the existing
 | `src/report.c` | Report/log output |
 | `src/plan.c` | Request parsing, layout planning, plan bundle writing, bundle verification and matching |
 | `src/apply.c` | Gated destructive apply, session/stage log, GPT writes, verify and recover |
+| `src/revert.c` | Plan-free revert (merge `unixnu` back into `userdata`) and `grow` (runs `resize.f2fs`) |
 | `src/selftest.c` | Host self-tests |
 | `installer/amethyst-unixnu.sh.in` | Terminal front end; the helper is appended after its last line |
-| `scripts/make-terminal-script.sh` | Packs `out/partitioner` into `dist/amethyst-unixnu.sh` |
+| `scripts/make-terminal-script.sh` | Packs `out/partitioner` and `out/resize.f2fs` into `dist/amethyst-unixnu.sh` |
+| `scripts/build-resize-f2fs.sh` | Static AArch64 `resize.f2fs` from AOSP `external/f2fs-tools` 1.16.0 and `external/e2fsprogs` libuuid |
+| `third_party/f2fs-tools/config.h` | Build configuration for that static musl build (no libsparse, libselinux, lz4 or lzo) |
 | `examples/` | Sample requests plus inspect/plan output from a synthetic fixture |
 | `tests/make_fixture.py` | Synthetic Amethyst-like GPT/F2FS/sysfs fixture |
 | `tests/corrupt_fixture.py` | Builds deliberately broken fixture variants for failure-path tests |
@@ -125,7 +128,10 @@ The script:
 3. rejects a dynamically linked helper or a non-AArch64/non-ELF64 result;
 4. optionally runs the helper self-test under `qemu-aarch64`;
 5. substitutes the helper SHA-256 and size into the terminal front end;
-6. appends the helper to make `dist/amethyst-unixnu.sh` and writes `dist/SHA256SUMS`.
+6. builds `out/resize.f2fs` with `scripts/build-resize-f2fs.sh` (set
+   `SKIP_RESIZE_BUILD=1` to reuse an existing one);
+7. appends the helper and `resize.f2fs` to make `dist/amethyst-unixnu.sh` and
+   writes `dist/SHA256SUMS`.
 
 The shipped helper is built **without** `-DUNIXNU_TESTING`, so no test hook is
 present. The host test binary includes the hooks and is never packaged.

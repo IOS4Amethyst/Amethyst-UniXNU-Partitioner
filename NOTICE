@@ -26,5 +26,20 @@ caused by use, misuse, interruption, or an unsupported layout. This project
 does not install an operating system, does not format unixnu, and cannot
 restore file contents from a GPT backup.
 
+dist/amethyst-unixnu.sh and out/resize.f2fs contain a statically linked
+resize.f2fs built, unmodified, from:
+
+  f2fs-tools 1.16.0 (2023-04-11), AOSP external/f2fs-tools
+    fsck/ and the tools: GPL-2.0; lib/: LGPL-2.1
+    https://git.kernel.org/pub/scm/linux/kernel/git/jaegeuk/f2fs-tools.git
+  libuuid from e2fsprogs, AOSP external/e2fsprogs/lib/uuid: BSD-3-Clause
+  musl libc (static): MIT
+
+Its build recipe is scripts/build-resize-f2fs.sh with
+third_party/f2fs-tools/config.h. resize.f2fs is a separate program executed by
+the helper; it is not linked into this project's code, which stays under
+BSD-2-Clause-Patent. Anyone redistributing the script must also make the
+corresponding f2fs-tools source available under the GPL-2.0.
+
 Third-party tooling used to build and test this project (Android clang, musl,
 QEMU, Python, zip) is not redistributed here and remains under its own license.
